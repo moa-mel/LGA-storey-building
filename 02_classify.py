@@ -1,47 +1,137 @@
-"""Step 2: classify buildings (1 storey / 2 storey / 3+) and build a hand-labeling sample.
-
-    pip install pandas
-    python 02_classify.py buildings_Agege_123456.csv
-
-Outputs (named after the input file):
-    <name>_classified.csv     every building with its class
-    <name>_label_sample.csv   ~200 buildings to label by hand (fill in 'your_label')
-"""
+import glob
 import os
 import sys
+
 import pandas as pd
 
-CUT_1_TO_2 = 4.5    # metres: provisional cutoffs, adjust after labeling
-CUT_2_TO_3 = 7.5
-SAMPLE_PER_CLASS = 70
-SEED = 42
+EXPECTED_LGAS = 774
 
-if len(sys.argv) < 2:
-    raise SystemExit("usage: python 02_classify.py <buildings csv>")
-path = sys.argv[1]
-stem = os.path.splitext(os.path.basename(path))[0]
-df = pd.read_csv(path)
+REQUIRED_COLUMNS = [
+    "lga",
+    "state",
+    "shapeID",
+    "total_buildings",
+    "height_unknown",
+    "storey_1",
+    "storey_2",
+    "storey_3_plus"
+]
 
-print("Total buildings:", len(df))
-print("Buildings with no height value:", df["median"].isna().sum())
-df = df.dropna(subset=["median"]).copy()
+COUNT_COLUMNS = [
+    "total_buildings",
+    "height_unknown",
+    "storey_1",
+    "storey_2",
+    "storey_3_plus"
+]
 
-df["class"] = pd.cut(df["median"], [-1, CUT_1_TO_2, CUT_2_TO_3, 1000],
-                     labels=["1 storey", "2 storey", "3+"])
-print("\nClass totals:")
-print(df["class"].value_counts().reindex(["1 storey", "2 storey", "3+"]))
-print("\nHeight summary (m):")
-print(df["median"].describe())
+folder = sys.argv[1] if len(sys.argv) > 1 else "."
 
-df.to_csv(stem + "_classified.csv", index=False)
+if not os.path.isdir(folder):
+    raise SystemExit(f"Folder not found: {folder}")
 
-parts = []
-for cls, g in df.groupby("class", observed=True):
-    parts.append(g.sample(min(len(g), SAMPLE_PER_CLASS), random_state=SEED))
-sample = pd.concat(parts).sample(frac=1, random_state=SEED).reset_index(drop=True)
-sample["map_link"] = sample.apply(
-    lambda r: "https://www.google.com/maps/@?api=1&map_action=map&center=%f,%f&zoom=20&basemap=satellite"
-              % (r["latitude"], r["longitude"]), axis=1)
-sample["your_label"] = ""    # type 1, 2 or 3 after looking at the building
-sample.to_csv(stem + "_label_sample.csv", index=False)
-print("\nWrote %s_classified.csv and %s_label_sample.csv (%d rows)" % (stem, stem, len(sample)))
+files = sorted(
+    glob.glob(os.path.join(folder, "summary_*.csv"))
+)
+
+if not files:
+    raise SystemExit(
+        "No summary_*.csv files found in " + folder
+    )
+
+frames = []
+
+for file_path in files:
+    try:
+        current = pd.read_csv(file_path)
+    except Exception as exc:
+        print(f"Could not read {file_path}: {exc}")
+        continue
+
+    missing_columns = [
+        column for column in REQUIRED_COLUMNS
+        if column not in current.columns
+    ]
+
+    if missing_columns:
+        print(
+            f"Skipping {file_path}. Missing columns: "
+            + ", ".join(missing_columns)
+        )
+        continue
+
+    frames.append(current[REQUIRED_COLUMNS])
+
+if not frames:
+    raise SystemExit("No valid summary CSV files were found.")
+
+df = pd.concat(frames, ignore_index=True)
+
+# Normalize text fields.
+df["lga"] = df["lga"].astype("string").str.strip()
+df["state"] = df["state"].astype("string").str.strip()
+df["shapeID"] = df["shapeID"].astype("string").str.strip()
+
+# Convert count columns to numeric.
+for column in COUNT_COLUMNS:
+    df[column] = pd.to_numeric(
+        df[column], errors="coerce"
+    ).fillna(0).astype("int64")
+
+# Detect duplicates using the LGA identity fields.
+duplicate_mask = df.duplicated(
+    subset=["state", "lga", "shapeID"],
+    keep="first"
+)
+
+duplicate_count = int(duplicate_mask.sum())
+
+if duplicate_count:
+    print(
+        f"Warning: found {duplicate_count} duplicate LGA records. "
+        "Keeping the first occurrence of each."
+    )
+    df = df.loc[~duplicate_mask].copy()
+
+df = (
+    df.sort_values(["state", "lga"])
+    .reset_index(drop=True)
+)
+
+# Save LGA-level national table.
+lga_output = "nigeria_lga_summary.csv"
+df.to_csv(lga_output, index=False)
+
+# Aggregate LGA summaries into state-level totals.
+state_summary = (
+    df.groupby("state", dropna=False)[COUNT_COLUMNS]
+    .sum()
+    .reset_index()
+    .sort_values("state")
+)
+
+state_output = "nigeria_state_summary.csv"
+state_summary.to_csv(state_output, index=False)
+
+print("\nMerge completed.")
+print("LGA records:", len(df))
+print("Expected LGA count:", EXPECTED_LGAS)
+
+if len(df) != EXPECTED_LGAS:
+    print(
+        "Warning: the number of records does not match "
+        f"the expected {EXPECTED_LGAS} LGAs. "
+        "Check for missing or duplicate exports."
+    )
+else:
+    print("LGA record count matches the expected count.")
+
+print("\nNational totals:")
+print(df[COUNT_COLUMNS].sum().to_string())
+
+print("\nState-level totals:")
+print(state_summary.to_string(index=False))
+
+print("\nFiles created:")
+print(lga_output)
+print(state_output)
