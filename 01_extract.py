@@ -14,8 +14,14 @@ Output goes to your Google Drive as CSV files (Earth Engine exports).
 import argparse
 import time
 import ee
+import os
 
-CLOUD_PROJECT = "AIzaSyDV59OJ7gyG03zd7h1SDoPjgkSunskVSJY"   # <- change this
+CLOUD_PROJECT = os.getenv("CLOUD_PROJECT")
+
+if not CLOUD_PROJECT:
+    raise RuntimeError(
+        "CLOUD_PROJECT is missing. Add it to your environment variables."
+    )
 MIN_CONFIDENCE = 0.75                       # footprint confidence cutoff
 YEAR_START = 1767225600                     # 1 Jan 2026 00:00:00 UTC (epoch seconds)
 YEAR_END = 1798761600                       # 1 Jan 2027 00:00:00 UTC (epoch seconds)
