@@ -25,11 +25,30 @@ Create a `.env` file containing `CLOUD_PROJECT=your-gcp-project-id`.
 ```
 python 01_extract.py --list                       # valid LGA names
 python 01_extract.py --lga "Lagos Island" Ikeja   # counts printed and saved to results/lga_summary.csv
+python 01_extract.py --state Lagos                # every LGA in a state + state totals (skips saved; --refresh to redo)
 python 01_extract.py --all                        # every LGA; resumable, skips finished ones
 python 03_merge_summaries.py                      # results/nigeria_lga_summary.csv + nigeria_state_summary.csv
 ```
 
 `--workers N` sets how many LGAs are computed in parallel (default 4).
+
+### API: one state or LGA on demand
+
+```
+uvicorn api:app --port 8000        # docs at http://localhost:8000/docs
+```
+
+| Endpoint | Returns |
+|---|---|
+| `GET /states` | States with their IDs and how many LGAs each has |
+| `GET /states/{state}/lgas` | LGAs in a state, with counts where already saved (no computing) |
+| `GET /states/{state}/summary` | Totals for a state; computes any missing LGAs, which can take minutes |
+| `GET /states/{state}/lgas/{lga}` | One LGA |
+| `GET /lgas/{lga_id}` | One LGA by its geoBoundaries shapeID |
+
+`{state}` and `{lga}` accept either an ID or a name, e.g. `/states/Lagos/lgas/Ikeja`. Saved results in `results/lga_summary.csv` come back instantly. Anything not yet saved is computed in Earth Engine, saved and then returned, so `01_extract.py --all` and the API share the same cache. Add `?refresh=true` to recompute.
+
+The first time the API starts, it builds `results/lga_index.json`, which maps each LGA to its state. This is a single Earth Engine call.
 
 ### Fallbacks that use Drive exports
 

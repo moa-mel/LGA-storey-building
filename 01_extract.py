@@ -5,6 +5,7 @@ so there is no Drive export or CSV download in the default mode.
 
     python 01_extract.py --list
     python 01_extract.py --lga "Lagos Island" Ikeja
+    python 01_extract.py --state Lagos Ogun       # every LGA in these states, plus state totals
     python 01_extract.py --all                    # resumable; skips LGAs already done
     python 01_extract.py --all --workers 8        # more LGAs in parallel
 
@@ -14,156 +15,39 @@ Fallbacks (use Drive export tasks):
     python 01_extract.py --lga Ikeja --buildings  # one row per building, then run 02_classify.py
 
 Results of direct mode go to results/lga_summary.csv.
+For fetching single LGAs or states on demand, see api.py.
 """
 import argparse
-import csv
 import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import ee
-from dotenv import load_dotenv
 
-from config import (
-    CLASS_LABELS,
-    CUT_1_TO_2,
-    CUT_2_TO_3,
-    MIN_CONFIDENCE,
-    SUMMARY_FIELDS,
-    TEMPORAL_END,
-    TEMPORAL_START,
+from buildings import (
+    RESULTS_DIR,
+    SUMMARY_CSV,
+    buildings_in,
+    fetch_summary,
+    initialize,
+    latest_height_image,
+    lga_index,
+    lga_summary,
+    lgas,
+    list_lgas,
+    load_results,
+    save_result,
 )
+from config import SUMMARY_FIELDS
 
-RESULTS_DIR = "results"
-SUMMARY_CSV = os.path.join(RESULTS_DIR, "lga_summary.csv")
 FAILED_TXT = os.path.join(RESULTS_DIR, "failed_lgas.txt")
-
-LGA_ASSET = "WM/geoLab/geoBoundaries/600/ADM2"
-STATE_ASSET = "WM/geoLab/geoBoundaries/600/ADM1"
-BUILDINGS_ASSET = "GOOGLE/Research/open-buildings/v3/polygons"
-HEIGHT_ASSET = "GOOGLE/Research/open-buildings-temporal/v1"
-
 MAX_ACTIVE_TASKS = 5
 TASK_POLL_SECONDS = 30
 
 
-# ---------------------------------------------------------------------------
-# Earth Engine computation (runs on Google's servers)
-# ---------------------------------------------------------------------------
-
-def lgas():
-    return ee.FeatureCollection(LGA_ASSET).filter(ee.Filter.eq("shapeGroup", "NGA"))
-
-
-def states():
-    return ee.FeatureCollection(STATE_ASSET).filter(ee.Filter.eq("shapeGroup", "NGA"))
-
-
-def latest_height_image(geometry):
-    """Height image from the latest timestamp covering this area, masked to buildings.
-
-    Returns (image, latest_timestamp). If no imagery exists, the image is fully
-    masked, so every building is counted as height_unknown instead of failing.
-    """
-    collection = (
-        ee.ImageCollection(HEIGHT_ASSET)
-        .filterDate(TEMPORAL_START, TEMPORAL_END)
-        .filterBounds(geometry)
-    )
-    latest = collection.aggregate_max("system:time_start")
-    mosaic = collection.filter(ee.Filter.eq("system:time_start", latest)).mosaic()
-
-    empty = (
-        ee.Image.constant([0, 0])
-        .rename(["building_presence", "building_height"])
-        .updateMask(0)
-    )
-    image = ee.Image(ee.Algorithms.If(collection.size().gt(0), mosaic, empty))
-
-    presence = image.select("building_presence")
-    height = image.select("building_height")
-    height = height.updateMask(presence.gt(0)).updateMask(height.gt(0))
-    return height, latest
-
-
-def lga_summary(lga):
-    """Building counts by storey class for one LGA, as an ee.Feature."""
-    lga = ee.Feature(lga)
-    geometry = lga.geometry()
-
-    height, latest = latest_height_image(geometry)
-
-    buildings = (
-        ee.FeatureCollection(BUILDINGS_ASSET)
-        .filterBounds(geometry)
-        .filter(ee.Filter.gte("confidence", MIN_CONFIDENCE))
-    )
-
-    # Median height under each footprint, as property "median".
-    measured = height.reduceRegions(
-        collection=buildings,
-        reducer=ee.Reducer.median(),
-        scale=4,
-        tileScale=4,
-    )
-
-    labels = ee.List(CLASS_LABELS)
-
-    def classify(feature):
-        median = ee.Number(feature.get("median"))
-        index = median.gte(CUT_1_TO_2).add(median.gte(CUT_2_TO_3))
-        return feature.set("cls", labels.get(index))
-
-    # One pass over the buildings: histogram of class labels.
-    histogram = ee.Dictionary(
-        measured.filter(ee.Filter.notNull(["median"]))
-        .map(classify)
-        .aggregate_histogram("cls")
-    )
-    classified = ee.Number(ee.Algorithms.If(
-        histogram.size().gt(0), histogram.values().reduce(ee.Reducer.sum()), 0
-    ))
-    total = buildings.size()
-
-    state_matches = states().filterBounds(geometry.centroid(100))
-    state = ee.Algorithms.If(
-        state_matches.size().gt(0),
-        state_matches.first().get("shapeName"),
-        "Unknown",
-    )
-    image_year = ee.Algorithms.If(latest, ee.Date(latest).format("YYYY"), "none")
-
-    return ee.Feature(None, {
-        "lga": lga.get("shapeName"),
-        "state": state,
-        "shapeID": lga.get("shapeID"),
-        "image_year": image_year,
-        "total_buildings": total,
-        "height_unknown": total.subtract(classified),
-        "storey_1": histogram.get("storey_1", 0),
-        "storey_2": histogram.get("storey_2", 0),
-        "storey_3_plus": histogram.get("storey_3_plus", 0),
-    })
-
-
-# ---------------------------------------------------------------------------
-# Local helpers
-# ---------------------------------------------------------------------------
-
 def safe_name(value):
     return re.sub(r"[^A-Za-z0-9_-]+", "_", str(value)).strip("_")
-
-
-def list_lgas():
-    """[(name, shapeID), ...] without downloading any geometry."""
-    pairs = (
-        lgas()
-        .reduceColumns(ee.Reducer.toList(2), ["shapeName", "shapeID"])
-        .get("list")
-        .getInfo()
-    )
-    return [(name, shape_id) for name, shape_id in pairs]
 
 
 def resolve_lgas(requested, available):
@@ -188,27 +72,50 @@ def resolve_lgas(requested, available):
     return list(dict.fromkeys(resolved))
 
 
-def load_results():
-    if not os.path.exists(SUMMARY_CSV):
-        return {}
-    with open(SUMMARY_CSV, newline="", encoding="utf-8") as f:
-        return {row["shapeID"]: row for row in csv.DictReader(f)}
+def resolve_states(requested):
+    """LGAs in the requested states (by name or state ID). Returns ([(name, shapeID)], {state: [shapeIDs]})."""
+    index = lga_index()
+    by_state = {}
+    for entry in index:
+        by_state.setdefault(entry["state"], []).append(entry)
+
+    lookup = {}
+    for state, entries in by_state.items():
+        lookup[state.casefold()] = state
+        lookup[entries[0]["state_id"].casefold()] = state
+
+    targets, groups, missing = [], {}, []
+    for ref in requested:
+        state = lookup.get(ref.casefold())
+        if not state:
+            missing.append(ref)
+            continue
+        entries = sorted(by_state[state], key=lambda e: e["lga"])
+        groups[state] = [e["shapeID"] for e in entries]
+        targets.extend((e["lga"], e["shapeID"]) for e in entries)
+
+    if missing:
+        raise SystemExit(
+            "These states were not found: " + ", ".join(missing)
+            + ". Valid states: " + ", ".join(sorted(by_state))
+        )
+    return list(dict.fromkeys(targets)), groups
 
 
-def save_results(rows):
-    os.makedirs(RESULTS_DIR, exist_ok=True)
-    ordered = sorted(rows.values(), key=lambda r: (r["state"], r["lga"]))
-    tmp = SUMMARY_CSV + ".tmp"
-    with open(tmp, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=SUMMARY_FIELDS, extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(ordered)
-    os.replace(tmp, SUMMARY_CSV)
-
-
-def fetch_summary(shape_id):
-    lga = lgas().filter(ee.Filter.eq("shapeID", shape_id)).first()
-    return lga_summary(lga).toDictionary().getInfo()
+def print_state_totals(groups):
+    rows = load_results()
+    fields = ["total_buildings", "storey_1", "storey_2", "storey_3_plus", "height_unknown"]
+    for state, shape_ids in groups.items():
+        done = [rows[sid] for sid in shape_ids if sid in rows]
+        totals = {f: sum(int(float(r[f])) for r in done) for f in fields}
+        print(f"\n=== {state}: {len(done)}/{len(shape_ids)} LGAs counted ===")
+        for r in sorted(done, key=lambda r: r["lga"]):
+            print_row(r)
+        print(
+            f"  TOTAL: total={totals['total_buildings']}  1-storey={totals['storey_1']}  "
+            f"2-storey={totals['storey_2']}  3+={totals['storey_3_plus']}  "
+            f"unknown={totals['height_unknown']}"
+        )
 
 
 def print_row(row):
@@ -221,10 +128,10 @@ def print_row(row):
 
 
 def run_direct(targets, workers, skip_done):
-    rows = load_results()
     if skip_done:
+        done_ids = load_results()
         before = len(targets)
-        targets = [t for t in targets if t[1] not in rows]
+        targets = [t for t in targets if t[1] not in done_ids]
         if before != len(targets):
             print(f"Skipping {before - len(targets)} LGAs already in {SUMMARY_CSV}.")
 
@@ -242,8 +149,7 @@ def run_direct(targets, workers, skip_done):
                 failed.append((name, sid, str(exc)))
                 print(f"[{done}/{len(targets)}] FAILED {name}: {exc}")
                 continue
-            rows[sid] = row
-            save_results(rows)  # save after each LGA so an interrupted run can resume
+            save_result(row)  # save after each LGA so an interrupted run can resume
             print(f"[{done}/{len(targets)}] done")
             print_row(row)
 
@@ -302,7 +208,7 @@ def export_buildings(targets):
         geometry = lga.geometry()
         height, _ = latest_height_image(geometry)
 
-        def add_metadata(feature):
+        def add_metadata(feature, name=name):
             centroid = feature.geometry().centroid(1).coordinates()
             return feature.set({
                 "building_id": feature.id(),
@@ -311,14 +217,11 @@ def export_buildings(targets):
                 "lga": name,
             })
 
-        buildings = (
-            ee.FeatureCollection(BUILDINGS_ASSET)
-            .filterBounds(geometry)
-            .filter(ee.Filter.gte("confidence", MIN_CONFIDENCE))
-            .map(add_metadata)
-        )
         measured = height.reduceRegions(
-            collection=buildings, reducer=ee.Reducer.median(), scale=4, tileScale=4
+            collection=buildings_in(geometry).map(add_metadata),
+            reducer=ee.Reducer.median(),
+            scale=4,
+            tileScale=4,
         )
         start_export(
             measured,
@@ -340,6 +243,10 @@ def main():
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--list", action="store_true", help="Print all Nigerian LGA names.")
     mode.add_argument("--lga", nargs="+", help="One or more exact LGA names.")
+    mode.add_argument("--state", nargs="+",
+                      help="One or more state names or IDs: every LGA in those states.")
+    ap.add_argument("--refresh", action="store_true",
+                    help="With --state: recompute LGAs that are already saved.")
     mode.add_argument("--all", action="store_true", help="All Nigerian LGAs.")
     ap.add_argument("--workers", type=int, default=4,
                     help="LGAs computed in parallel in direct mode (default 4).")
@@ -350,32 +257,37 @@ def main():
                      help="Export one row per building to Google Drive (with --lga only).")
     args = ap.parse_args()
 
-    if args.buildings and not args.lga:
-        ap.error("--buildings works with --lga only.")
+    if args.buildings and not (args.lga or args.state):
+        ap.error("--buildings works with --lga or --state only.")
 
-    load_dotenv()
-    project = os.getenv("CLOUD_PROJECT")
-    if not project:
-        raise SystemExit("CLOUD_PROJECT is missing. Add CLOUD_PROJECT=your-project-id to .env.")
-    ee.Initialize(project=project)
+    initialize()
 
-    available = list_lgas()
-
-    if args.list:
-        for name in sorted(name for name, _ in available):
-            print(name)
-        return
-
-    targets = resolve_lgas(args.lga, available) if args.lga else available
+    groups = None
+    if args.state:
+        targets, groups = resolve_states(args.state)
+    else:
+        available = list_lgas()
+        if args.list:
+            for name in sorted(name for name, _ in available):
+                print(name)
+            return
+        targets = resolve_lgas(args.lga, available) if args.lga else available
 
     if args.buildings:
         export_buildings(targets)
     elif args.export:
-        description = "lga_summary_all" if args.all else "lga_summary_" + "_".join(
-            safe_name(sid) for _, sid in targets)[:90]
+        if args.all:
+            description = "lga_summary_all"
+        elif groups:
+            description = "lga_summary_" + "_".join(safe_name(s) for s in groups)[:90]
+        else:
+            description = "lga_summary_" + "_".join(safe_name(sid) for _, sid in targets)[:90]
         export_summaries([sid for _, sid in targets], description)
     else:
-        run_direct(targets, args.workers, skip_done=args.all)
+        skip_done = args.all or (bool(args.state) and not args.refresh)
+        run_direct(targets, args.workers, skip_done=skip_done)
+        if groups:
+            print_state_totals(groups)
 
 
 if __name__ == "__main__":
