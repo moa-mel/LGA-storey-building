@@ -56,7 +56,7 @@ Successful execution displays the number of states, total LGAs, LGAs with summar
 
 ### API: one state or LGA on demand
 
-```
+```bash
 python -m uvicorn api:app --port 8000 --reload        # docs at http://localhost:8000/docs
 ```
 
