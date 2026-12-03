@@ -30,12 +30,34 @@ python 01_extract.py --all                        # every LGA; resumable, skips 
 python 03_merge_summaries.py                      # results/nigeria_lga_summary.csv + nigeria_state_summary.csv
 ```
 
+### Import LGA Summary Data into the Database
+
+After generating the national LGA summary CSV files, run the following command to import the LGA and state summary data into PostgreSQL:
+
+```bash
+python import_summaries.py
+```
+
+The script reads:
+
+- `results/lga_index.json` – LGA and state metadata.
+- `results/nigeria_lga_summary.csv` – Building and storey-count summaries.
+
+It populates the following database tables:
+
+- `states` – State records.
+- `lga_summaries` – LGA building totals and storey classifications.
+
+**Run this command again whenever you update or regenerate the national summary CSV files** to update the database with the latest data.
+
+Successful execution displays the number of states, total LGAs, LGAs with summaries, and LGAs without summaries.
+
 `--workers N` sets how many LGAs are computed in parallel (default 4).
 
 ### API: one state or LGA on demand
 
 ```
-uvicorn api:app --port 8000        # docs at http://localhost:8000/docs
+python -m uvicorn api:app --port 8000 --reload        # docs at http://localhost:8000/docs
 ```
 
 | Endpoint | Returns |

@@ -277,12 +277,19 @@ def main():
         export_buildings(targets)
     elif args.export:
         if args.all:
-            description = "lga_summary_all"
-        elif groups:
-            description = "lga_summary_" + "_".join(safe_name(s) for s in groups)[:90]
+           description = "lga_summary_all"
         else:
-            description = "lga_summary_" + "_".join(safe_name(sid) for _, sid in targets)[:90]
+           description = "lga_summary_selected"
+
         export_summaries([sid for _, sid in targets], description)
+    # elif args.export:
+    #     if args.all:
+    #         description = "lga_summary_all"
+    #     elif groups:
+    #         description = "lga_summary_" + "_".join(safe_name(s) for s in groups)[:90]
+    #     else:
+    #         description = "lga_summary_" + "_".join(safe_name(sid) for _, sid in targets)[:90]
+    #     export_summaries([sid for _, sid in targets], description)
     else:
         skip_done = args.all or (bool(args.state) and not args.refresh)
         run_direct(targets, args.workers, skip_done=skip_done)
