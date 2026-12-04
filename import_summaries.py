@@ -40,10 +40,14 @@ def load_summaries():
 
 def import_data():
     if not os.path.exists(INDEX_FILE):
-        raise FileNotFoundError(f"Missing file: {INDEX_FILE}")
+        raise SystemExit(
+            f"Missing file: {INDEX_FILE}. Create it with: python 01_extract.py --index"
+        )
 
     if not os.path.exists(SUMMARY_FILE):
-        raise FileNotFoundError(f"Missing file: {SUMMARY_FILE}")
+        raise SystemExit(
+            f"Missing file: {SUMMARY_FILE}. Create it with: python 03_merge_summaries.py"
+        )
 
     with open(INDEX_FILE, "r", encoding="utf-8") as file:
         lga_index = json.load(file)

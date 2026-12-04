@@ -1,3 +1,13 @@
+"""HTTP API: building counts by storey class, read from PostgreSQL.
+
+The API only reads the database; it never runs Earth Engine. New or recomputed
+LGAs show up after:
+    python 01_extract.py --all          (or --state / --lga)
+    python 03_merge_summaries.py
+    python import_summaries.py
+
+    python -m uvicorn api:app --port 8000     # docs at http://localhost:8000/docs
+"""
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
@@ -270,18 +280,49 @@ def lga_by_id(lga_id: str):
 # INDIVIDUAL BUILDINGS
 # --------------------------------------------------
 
+def resolve_lga_id(session, lga_id, lga, state):
+    """Turn lga_id, or an LGA name (plus state if the name is ambiguous), into one LGA ID."""
+    if lga_id:
+        if not session.get(LGASummary, lga_id):
+            raise HTTPException(404, f"LGA ID not found: {lga_id}")
+        return lga_id
+
+    if not lga:
+        raise HTTPException(400, "Give lga_id, or lga (name), optionally with state.")
+
+    query = session.query(LGASummary).filter(func.lower(LGASummary.lga) == lga.lower())
+    if state:
+        query = query.filter(LGASummary.state_id == get_state(session, state).state_id)
+    matches = query.all()
+
+    if not matches:
+        raise HTTPException(404, f"LGA not found: {lga}")
+    if len(matches) > 1:
+        raise HTTPException(409, {
+            "error": f"LGA name '{lga}' exists in more than one state. Add state=... or use lga_id.",
+            "options": [
+                {"lga_id": m.lga_id, "lga": m.lga, "state": m.state} for m in matches
+            ],
+        })
+    return matches[0].lga_id
+
+
 @app.get("/buildings")
 def list_buildings(
-    lga: str,
+    lga_id: str | None = None,
+    lga: str | None = None,
+    state: str | None = None,
     limit: int = 100,
     offset: int = 0,
 ):
+    """Individual buildings in one LGA, by lga_id or by name (add state if the name is ambiguous)."""
     session = get_session()
 
     try:
+        target = resolve_lga_id(session, lga_id, lga, state)
         rows = (
             session.query(Building)
-            .filter(func.lower(Building.lga) == lga.lower())
+            .filter(Building.lga_id == target)
             .order_by(Building.id)
             .offset(offset)
             .limit(min(max(limit, 1), 1000))
@@ -291,6 +332,7 @@ def list_buildings(
         return [
             {
                 "building_id": row.building_id,
+                "lga_id": row.lga_id,
                 "lga": row.lga,
                 "latitude": row.latitude,
                 "longitude": row.longitude,

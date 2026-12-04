@@ -132,7 +132,7 @@ def lga_summary(lga):
         "shapeID": lga.get("shapeID"),
         "image_year": image_year,
         "total_buildings": total,
-        "height_unknown": total.subtract(classified),
+        "height_unknown": total.subtract(classified).toInt(),
         "storey_1": histogram.get("storey_1", 0),
         "storey_2": histogram.get("storey_2", 0),
         "storey_3_plus": histogram.get("storey_3_plus", 0),

@@ -8,7 +8,8 @@ from sqlalchemy import (
     String,
     Float,
     ForeignKey,
-    UniqueConstraint,
+    Index,
+    text,
 )
 from sqlalchemy.orm import declarative_base, sessionmaker
 
@@ -65,6 +66,9 @@ class Building(Base):
 
     id = Column(Integer, primary_key=True)
     building_id = Column(String, nullable=False)
+    # LGA names are not unique across states (e.g. Surulere: Lagos and Oyo), so
+    # buildings are tied to an LGA by its geoBoundaries shapeID. `lga` is the name, for display.
+    lga_id = Column(String, index=True)
     lga = Column(String, nullable=False, index=True)
     latitude = Column(Float)
     longitude = Column(Float)
@@ -74,9 +78,30 @@ class Building(Base):
     storey_class = Column(String, nullable=False, index=True)
 
     __table_args__ = (
-        UniqueConstraint("building_id", "lga", name="uq_building_lga"),
+        Index("uq_building_lga_id", "building_id", "lga_id", unique=True),
     )
+
+
+def _upgrade_buildings_table(connection):
+    """Bring a buildings table created before lga_id existed up to date. Safe to re-run."""
+    connection.execute(text("ALTER TABLE buildings ADD COLUMN IF NOT EXISTS lga_id VARCHAR"))
+    connection.execute(text("CREATE INDEX IF NOT EXISTS ix_buildings_lga_id ON buildings (lga_id)"))
+    connection.execute(text("ALTER TABLE buildings DROP CONSTRAINT IF EXISTS uq_building_lga"))
+    connection.execute(text(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_building_lga_id ON buildings (building_id, lga_id)"
+    ))
+    # Fill lga_id on old rows, only where the LGA name belongs to exactly one LGA.
+    connection.execute(text("""
+        UPDATE buildings b
+        SET lga_id = l.lga_id
+        FROM lga_summaries l
+        WHERE b.lga_id IS NULL
+          AND lower(b.lga) = lower(l.lga)
+          AND (SELECT count(*) FROM lga_summaries x WHERE lower(x.lga) = lower(l.lga)) = 1
+    """))
 
 
 def initialize_database():
     Base.metadata.create_all(bind=engine)
+    with engine.begin() as connection:
+        _upgrade_buildings_table(connection)

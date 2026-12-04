@@ -15,7 +15,7 @@ import pandas as pd
 
 from config import SUMMARY_FIELDS
 
-EXPECTED_LGAS = 774
+EXPECTED_LGAS = 772  # LGAs in geoBoundaries ADM2 (Nigeria officially has 774)
 DEFAULT_INPUT = os.path.join("results", "lga_summary.csv")
 OUTPUT_DIR = "results"
 COUNT_COLUMNS = ["total_buildings", "height_unknown", "storey_1", "storey_2", "storey_3_plus"]

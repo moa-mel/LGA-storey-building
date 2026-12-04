@@ -14,8 +14,11 @@ Fallbacks (use Drive export tasks):
     python 01_extract.py --all --export           # one export containing all LGA summaries
     python 01_extract.py --lga Ikeja --buildings  # one row per building, then run 02_classify.py
 
-Results of direct mode go to results/lga_summary.csv.
-For fetching single LGAs or states on demand, see api.py.
+Other:
+    python 01_extract.py --index                  # rebuild results/lga_index.json (LGA -> state)
+
+Results of direct mode go to results/lga_summary.csv. To serve them through the API:
+    python 03_merge_summaries.py && python import_summaries.py
 """
 import argparse
 import os
@@ -26,6 +29,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import ee
 
 from buildings import (
+    INDEX_JSON,
     RESULTS_DIR,
     SUMMARY_CSV,
     buildings_in,
@@ -208,13 +212,14 @@ def export_buildings(targets):
         geometry = lga.geometry()
         height, _ = latest_height_image(geometry)
 
-        def add_metadata(feature, name=name):
+        def add_metadata(feature, name=name, shape_id=shape_id):
             centroid = feature.geometry().centroid(1).coordinates()
             return feature.set({
                 "building_id": feature.id(),
                 "latitude": centroid.get(1),
                 "longitude": centroid.get(0),
                 "lga": name,
+                "lga_id": shape_id,
             })
 
         measured = height.reduceRegions(
@@ -226,7 +231,7 @@ def export_buildings(targets):
         start_export(
             measured,
             f"buildings_{safe_name(name)}_{safe_name(shape_id)}",
-            ["building_id", "lga", "latitude", "longitude",
+            ["building_id", "lga", "lga_id", "latitude", "longitude",
              "area_in_meters", "confidence", "median"],
         )
     print(
@@ -248,19 +253,31 @@ def main():
     ap.add_argument("--refresh", action="store_true",
                     help="With --state: recompute LGAs that are already saved.")
     mode.add_argument("--all", action="store_true", help="All Nigerian LGAs.")
+    mode.add_argument("--index", action="store_true",
+                      help="Rebuild results/lga_index.json (LGA -> state) and exit.")
     ap.add_argument("--workers", type=int, default=4,
                     help="LGAs computed in parallel in direct mode (default 4).")
     out = ap.add_mutually_exclusive_group()
     out.add_argument("--export", action="store_true",
                      help="Export summaries to Google Drive instead of returning them directly.")
     out.add_argument("--buildings", action="store_true",
-                     help="Export one row per building to Google Drive (with --lga only).")
+                     help="Export one row per building to Google Drive (with --lga or --state).")
     args = ap.parse_args()
 
     if args.buildings and not (args.lga or args.state):
         ap.error("--buildings works with --lga or --state only.")
 
     initialize()
+
+    if args.index:
+        index = lga_index(refresh=True)
+        print(f"Wrote {INDEX_JSON}: {len(index)} LGAs in "
+              f"{len({e['state_id'] for e in index})} states.")
+        return
+
+    if not args.list:
+        # import_summaries.py needs this file. Built once in Earth Engine, then read from disk.
+        lga_index()
 
     groups = None
     if args.state:
